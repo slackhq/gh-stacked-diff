@@ -105,6 +105,17 @@ using this workflow). If there is more than one commit on the
 associated branch, those commits are also listed (indented under
 their associated commit summary).
 
+A ✓ means the branch has not been pushed to the remote.
+
+A 🥞 beside a commit means its branch is part of a `gh stack` stack.
+The letter after it (A, B, ...) identifies the stack, starting from the
+bottom of the list. Commits with the same letter are in the same stack.
+The letter is omitted when there is only one stack.
+For a branch above another branch in the stack, only the commits since the
+merge-base with the branch below are listed, followed by a ⬇️ and the number of
+the commit for the branch below (omitted when it is the row directly below; its
+branch name if not in the list; ❓ if the merge-base could not be found).
+
 A ● means that multiple commits have the same subject.
 Change the subjects to differentiate commits.
 
@@ -113,6 +124,7 @@ Usage:
 
 Flags:
   -h, --help     help for log
+  -m, --main     Show the log as if run from the local main branch, instead of the current branch.
   -p, --poll     Keep polling for status updates. Implies --status.
                  Press Esc or Ctrl+C to exit.
   -s, --status   Show PR status including checks, approvals, and state.
@@ -157,6 +169,11 @@ If more than one commit is selected, you are asked how to create the PRs:
    Separate PRs              A PR is created for each commit.
 
 Use "--multiple-strategy" (combined, stacked, or separate) to skip the question.
+
+No Push:
+
+Use "--no-push" to only create the local branches. Nothing is pushed, no PRs
+are created, and PR-only flags (--draft, --reviewers, etc.) are ignored.
 
 Ticket Number:
 
@@ -224,8 +241,9 @@ Flags:
                                    will think that they have all passed. Default of -1 means to use 4 
                                    or the average number of checks of merged PRs, whatever is less. (default -1)
       --multiple-strategy string   How to handle multiple commits, skipping the prompt: combined, stacked, separate
+      --no-push                    Only create the local branches, do not push or create PRs
   -T, --no-template                Use the commit body as the PR description without applying the PR description template
-  -r, --reviewers string           Comma-separated list of Github usernames to add as reviewers once
+  -r, --reviewers string           Comma-separated list of Github usernames or org/team names to add as reviewers once
                                    checks have passed.
   -s, --silent                     Whether to use voice output (false) or be silent (true) to notify that reviewers have been added.
 
@@ -282,7 +300,7 @@ Flags:
                            to be added to a PR by Github, and if you add-reviewers too soon it
                            will think that they have all passed. Default of -1 means to use 4 
                            or the average number of checks of merged PRs, whatever is less. (default -1)
-  -r, --reviewers string   Comma-separated list of Github usernames to add as reviewers once
+  -r, --reviewers string   Comma-separated list of Github usernames or org/team names to add as reviewers once
                            checks have passed.
   -s, --silent             Whether to use voice output (false) or be silent (true) to notify that reviewers have been added.
 
@@ -327,7 +345,7 @@ Flags:
                            to be added to a PR by Github, and if you add-reviewers too soon it
                            will think that they have all passed. Default of -1 means to use 4 
                            or the average number of checks of merged PRs, whatever is less. (default -1)
-  -r, --reviewers string   Comma-separated list of Github usernames to add as reviewers once
+  -r, --reviewers string   Comma-separated list of Github usernames or org/team names to add as reviewers once
                            checks have passed.
   -s, --silent             Whether to use voice output (false) or be silent (true) to notify that reviewers have been added.
   -w, --when-checks-pass   Poll until all checks pass before adding reviewers (default true)
