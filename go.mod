@@ -2,7 +2,7 @@ module github.com/slackhq/gh-stacked-diff/v2
 
 go 1.24
 
-toolchain go1.26.10
+toolchain go1.27.4
 
 require (
 	github.com/charmbracelet/bubbles v0.20.0
