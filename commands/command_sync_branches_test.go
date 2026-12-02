@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"log/slog"
 	"os"
 	"strings"
@@ -672,4 +673,122 @@ func TestSdSyncBranches_WhenPRTargetsNonMainBase_ResetsToLocalBaseBranch(t *test
 	assert.Contains(branchFiles, "release-only-file")
 	assert.NotContains(branchFiles, "main-only-file")
 	assert.Equal("amended", util.ExecuteOrDie(util.ExecuteOptions{}, "git", "show", allCommits[0].Branch+":feature-file"))
+}
+
+// Creates branches "first" and "second" (second does not contain first), puts them in a gh stack, and
+// amends "second" on main so that only "second" is out of sync. Returns the commits, newest first.
+func setupOutOfSyncStack(t *testing.T) []templates.GitLog {
+	testutil.CommitFileChange("first", "file1", "first-content")
+	testParseArguments("new", "1")
+	testutil.CommitFileChange("second", "file2", "second-content")
+	testParseArguments("new", "1")
+	util.ExecuteOrDie(util.ExecuteOptions{}, "git", "reset", "--soft", "HEAD~1")
+	testutil.CommitFileChange("second", "file2", "amended")
+	allCommits := templates.GetAllCommits()
+	writeGhStackFile(t, allCommits[1].Branch, allCommits[0].Branch)
+	return allCommits
+}
+
+func TestSdSyncBranches_Stack_SelectingOneBranchRebuildsWholeStack(t *testing.T) {
+	assert := assert.New(t)
+	_ = testutil.InitTest(t, slog.LevelError)
+	allCommits := setupOutOfSyncStack(t)
+
+	// Enter on the newest row selects its whole stack.
+	interactive.SendToProgram(0, interactive.NewMessageKey(tea.KeyEnter))
+
+	out := testParseArguments("--log-level", "info", "sync-branches")
+
+	secondBranch := allCommits[0].Branch
+	firstBranch := allCommits[1].Branch
+	assert.Equal("amended", util.ExecuteOrDie(util.ExecuteOptions{}, "git", "show", secondBranch+":file2"))
+	assert.Equal("first-content", util.ExecuteOrDie(util.ExecuteOptions{}, "git", "show", secondBranch+":file1"),
+		"second should be stacked on first")
+	_, err := util.Execute(util.ExecuteOptions{}, "git", "merge-base", "--is-ancestor", firstBranch, secondBranch)
+	assert.NoError(err, "first should be an ancestor of second")
+	assert.Equal(gitutil.GetLocalMainBranchOrDie(), strings.TrimSpace(util.ExecuteOrDie(util.ExecuteOptions{}, "git", "rev-parse", "--abbrev-ref", "HEAD")))
+	assert.Contains(out, "sd checkout 1 && gh stack push && git checkout "+gitutil.GetLocalMainBranchOrDie())
+}
+
+func TestSdSyncBranches_Stack_UnselectingOneBranchUnselectsWholeStack(t *testing.T) {
+	assert := assert.New(t)
+	_ = testutil.InitTest(t, slog.LevelError)
+	allCommits := setupOutOfSyncStack(t)
+	tipBefore := util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch)
+
+	// Cancelling exits via appConfig.Exit, which the test harness turns into a panic.
+	defer func() {
+		_ = recover()
+		assert.Equal(tipBefore, util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch))
+	}()
+
+	// Select (selects both rows), unselect on the other row (unselects both), cancel.
+	interactive.SendToProgram(0,
+		interactive.NewMessageKey(tea.KeySpace),
+		interactive.NewMessageKey(tea.KeyDown),
+		interactive.NewMessageKey(tea.KeySpace),
+		interactive.NewMessageKey(tea.KeyEsc),
+	)
+
+	testParseArguments("sync-branches")
+}
+
+func TestSdSyncBranches_Stack_CommandLineIndicatorIncludesWholeStack(t *testing.T) {
+	assert := assert.New(t)
+	_ = testutil.InitTest(t, slog.LevelError)
+	allCommits := setupOutOfSyncStack(t)
+
+	// list index 2 is the "first" commit, the lower branch of the stack
+	out := testParseArguments("--log-level", "info", "sync-branches", "2")
+
+	assert.Contains(out, "Including "+allCommits[0].Branch)
+	assert.Equal("first-content", util.ExecuteOrDie(util.ExecuteOptions{}, "git", "show", allCommits[0].Branch+":file1"))
+	assert.Equal("amended", util.ExecuteOrDie(util.ExecuteOptions{}, "git", "show", allCommits[0].Branch+":file2"))
+}
+
+func TestSdSyncBranches_Stack_BranchWithoutCommit_PanicsAndChangesNothing(t *testing.T) {
+	assert := assert.New(t)
+	_ = testutil.InitTest(t, slog.LevelError)
+	allCommits := setupOutOfSyncStack(t)
+	writeGhStackFile(t, allCommits[1].Branch, "missing-branch", allCommits[0].Branch)
+	tipBefore := util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch)
+
+	out := new(bytes.Buffer)
+	defer func() {
+		assert.NotNil(recover(), "expected exit for stack branch without a commit")
+		assert.Contains(out.String(), "missing-branch")
+		assert.Equal(tipBefore, util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch))
+	}()
+
+	testParseArgumentsWithOut(out, "sync-branches", "1")
+	assert.Fail("did not exit for stack branch without a commit")
+}
+
+func TestSdSyncBranches_Stack_CherryPickConflict_RestoresWholeStack(t *testing.T) {
+	assert := assert.New(t)
+	_ = testutil.InitTest(t, slog.LevelError)
+
+	testutil.CommitFileChange("setup", "file1", "base")
+	util.ExecuteOrDie(util.ExecuteOptions{}, "git", "push", "origin", gitutil.GetLocalMainBranchOrDie())
+	testutil.CommitFileChange("first", "file2", "f")
+	testParseArguments("new", "1")
+	testutil.CommitFileChange("second", "file1", "s1")
+	testParseArguments("new", "1")
+	// origin/main moves on with a change that conflicts with what "second" changes on top of "pre".
+	util.ExecuteOrDie(util.ExecuteOptions{}, "git", "reset", "--hard", "HEAD~2")
+	testutil.CommitFileChange("conflicting", "file1", "conflict")
+	util.ExecuteOrDie(util.ExecuteOptions{}, "git", "push", "origin", gitutil.GetLocalMainBranchOrDie())
+	testutil.CommitFileChange("pre", "file1", "pre")
+	testutil.CommitFileChange("first", "file2", "f")
+	testutil.CommitFileChange("second", "file1", "s2")
+	allCommits := templates.GetAllCommits()
+	writeGhStackFile(t, allCommits[1].Branch, allCommits[0].Branch)
+	firstTipBefore := util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[1].Branch)
+	secondTipBefore := util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch)
+
+	testParseArguments("sync-branches", "1")
+
+	assert.Equal(firstTipBefore, util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[1].Branch))
+	assert.Equal(secondTipBefore, util.ExecuteOrDieTrimmed(util.ExecuteOptions{}, "git", "rev-parse", allCommits[0].Branch))
+	assert.Equal(gitutil.GetLocalMainBranchOrDie(), strings.TrimSpace(util.ExecuteOrDie(util.ExecuteOptions{}, "git", "rev-parse", "--abbrev-ref", "HEAD")))
 }

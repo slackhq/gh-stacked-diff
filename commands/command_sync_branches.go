@@ -27,6 +27,11 @@ func createSyncBranchesCommand() *cobra.Command {
 			"Otherwise, shows a selection dialog with PR branches whose diffs differ from the\n" +
 			"commit on local " + gitutil.GetMainBranchForHelp() + ". Branches already in sync are not selectable.\n" +
 			"\n" +
+			"Branches in a `gh stack` stack are synced all or nothing: selecting one selects the whole stack, and\n" +
+			"every branch in the stack must have a commit ahead of origin/" + gitutil.GetMainBranchForHelp() + ". The stack is rebuilt\n" +
+			"locally, bottom first, by resetting each branch and cherry-picking its commit on top of the previous\n" +
+			"branch. Nothing is pushed; use `sd checkout <top-commit> && gh stack push` afterwards.\n" +
+			"\n" +
 			"Draft PRs: Branch is recreated from origin/" + gitutil.GetMainBranchForHelp() + " with the commit\n" +
 			"cherry-picked on top, then force-pushed.\n" +
 			"\n" +
@@ -70,17 +75,34 @@ func syncBranches(args []string, indicatorTypeString *string) {
 	mainBranch := gitutil.GetLocalMainBranchOrDie()
 	disabledBranches := make(map[string]bool)
 	updateTypes := make(map[string]branchUpdateType)
-	hasEnabledBranch := false
+	stacksByBranch := make(map[string][]string)
+	outOfSyncStacks := make(map[string]bool)
 	for i := range newCommits {
 		commit := &newCommits[i]
 		if !slices.Contains(prBranches, commit.Branch) {
 			continue
 		}
+		stack := gitutil.GetGhStackBranches(commit.Branch)
+		stackKey := strings.Join(stack, "\n")
+		if len(stack) > 0 {
+			stacksByBranch[commit.Branch] = stack
+			if outOfSyncStacks[stackKey] {
+				// Stacks are synced all or nothing, so there is no need to check the rest of the stack.
+				continue
+			}
+		}
 		updateType := getBranchUpdateType(commit, mainBranch)
 		updateTypes[commit.Branch] = updateType
 		if updateType == branchUpToDate {
 			disabledBranches[commit.Branch] = true
-		} else {
+		} else if len(stack) > 0 {
+			outOfSyncStacks[stackKey] = true
+		}
+	}
+	enableOutOfSyncStacks(disabledBranches, stacksByBranch)
+	hasEnabledBranch := false
+	for _, commit := range newCommits {
+		if slices.Contains(prBranches, commit.Branch) && !disabledBranches[commit.Branch] {
 			hasEnabledBranch = true
 		}
 	}
@@ -93,13 +115,28 @@ func syncBranches(args []string, indicatorTypeString *string) {
 		MultiSelect:      true,
 		Prompt:           "Select PR branches to update with " + mainBranch + ":",
 		DisabledBranches: disabledBranches,
+		GroupStacks:      true,
 	})
 	selectedCommits := filterSyncableCommits(targetCommits, prBranches, disabledBranches)
 	if len(selectedCommits) == 0 {
 		slog.Info("All selected PR branches are already in sync")
 		return
 	}
-	for _, commit := range selectedCommits {
+	selectedCommits = includeWholeStacks(selectedCommits, newCommits, prBranches, stacksByBranch)
+	stacks, plainCommits := splitStacks(selectedCommits, stacksByBranch)
+	requireCommitForEveryStackBranch(stacks, selectedCommits)
+	for _, stack := range stacks {
+		stackCommits := make([]templates.GitLog, len(stack))
+		for i, branch := range stack {
+			stackCommits[i] = selectedCommits[slices.IndexFunc(selectedCommits, func(commit templates.GitLog) bool { return commit.Branch == branch })]
+		}
+		if rebuildStack(stackCommits, mainBranch) {
+			topIndex := slices.IndexFunc(newCommits, func(commit templates.GitLog) bool { return commit.Branch == stack[len(stack)-1] }) + 1
+			slog.Info(fmt.Sprint("Stack ", strings.Join(stack, ", "), " was rebuilt locally. To push it run: ",
+				"sd checkout ", topIndex, " && gh stack push && git checkout ", mainBranch))
+		}
+	}
+	for _, commit := range plainCommits {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -115,6 +152,106 @@ func syncBranches(args []string, indicatorTypeString *string) {
 			}
 		}()
 	}
+}
+
+// enableOutOfSyncStacks makes the branches of a `gh stack` stack be enabled or disabled together:
+// a stack is disabled only if all of its branches that have a commit are in sync.
+func enableOutOfSyncStacks(disabledBranches map[string]bool, stacksByBranch map[string][]string) {
+	for _, stack := range stacksByBranch {
+		allInSync := true
+		for _, branch := range stack {
+			if _, hasCommit := stacksByBranch[branch]; hasCommit && !disabledBranches[branch] {
+				allInSync = false
+			}
+		}
+		if !allInSync {
+			for _, branch := range stack {
+				delete(disabledBranches, branch)
+			}
+		}
+	}
+}
+
+// includeWholeStacks adds to selected the commits of the other branches of any stack that it has a branch of,
+// because stacks are synced all or nothing.
+func includeWholeStacks(selected []templates.GitLog, newCommits []templates.GitLog, prBranches []string, stacksByBranch map[string][]string) []templates.GitLog {
+	result := slices.Clone(selected)
+	for _, commit := range selected {
+		for _, branch := range stacksByBranch[commit.Branch] {
+			if slices.ContainsFunc(result, func(c templates.GitLog) bool { return c.Branch == branch }) {
+				continue
+			}
+			index := slices.IndexFunc(newCommits, func(c templates.GitLog) bool { return c.Branch == branch })
+			if index == -1 || !slices.Contains(prBranches, branch) {
+				continue
+			}
+			slog.Info(fmt.Sprint("Including ", branch, " because it is in the same gh stack as ", commit.Branch))
+			result = append(result, newCommits[index])
+		}
+	}
+	return result
+}
+
+// splitStacks returns the stacks (branches in `gh stack` order, bottom first) that selected has branches of,
+// and the selected commits that are not in a stack.
+func splitStacks(selected []templates.GitLog, stacksByBranch map[string][]string) ([][]string, []templates.GitLog) {
+	stacks := [][]string{}
+	plainCommits := []templates.GitLog{}
+	for _, commit := range selected {
+		stack := stacksByBranch[commit.Branch]
+		if len(stack) == 0 {
+			plainCommits = append(plainCommits, commit)
+		} else if !slices.ContainsFunc(stacks, func(s []string) bool { return slices.Equal(s, stack) }) {
+			stacks = append(stacks, stack)
+		}
+	}
+	return stacks, plainCommits
+}
+
+// requireCommitForEveryStackBranch panics, before anything is changed, if a branch of any of the stacks has no commit in selected.
+func requireCommitForEveryStackBranch(stacks [][]string, selected []templates.GitLog) {
+	missing := []string{}
+	for _, stack := range stacks {
+		for _, branch := range stack {
+			if !slices.ContainsFunc(selected, func(c templates.GitLog) bool { return c.Branch == branch }) {
+				missing = append(missing, branch)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		panic(fmt.Sprint("Cannot sync a gh stack unless every branch in it has a commit that is ahead of origin/",
+			gitutil.GetRemoteMainBranchOrDie(), ". No commit for: ", strings.Join(missing, ", ")))
+	}
+}
+
+// rebuildStack recreates each branch of a `gh stack` stack locally, bottom first, as the commit cherry-picked on top of
+// the previous branch (the first is based on the merge-base with the remote main branch). Nothing is pushed.
+// commits are in stack order. If anything fails all of the branches are restored and false is returned.
+func rebuildStack(commits []templates.GitLog, mainBranch string) (success bool) {
+	appConfig := util.GetAppConfig()
+	rollbackManager := &gitutil.GitRollbackManager{}
+	defer func() {
+		if r := recover(); r != nil {
+			rollbackManager.Restore(r)
+			gitutil.GitSwitch(mainBranch)
+			slog.Warn(fmt.Sprint("Failed to rebuild stack, restored original branches: ", r))
+			success = false
+		}
+	}()
+	for _, commit := range commits {
+		gitutil.GitSwitch(commit.Branch)
+		rollbackManager.SaveState()
+	}
+	base := gitutil.GetSyncStartPoint(gitutil.GetRemoteMainBranchOrDie(), mainBranch)
+	for _, commit := range commits {
+		slog.Info(fmt.Sprint("Rebuilding stacked branch: ", commit.Branch))
+		gitutil.GitSwitch(commit.Branch)
+		util.ExecuteOrDie(util.ExecuteOptions{Io: appConfig.Io}, "git", "reset", "--hard", base)
+		gitutil.CherryPickOrDie(util.ExecuteOptions{Io: appConfig.Io}, "", commit.Commit)
+		base = commit.Branch
+	}
+	gitutil.GitSwitch(mainBranch)
+	return true
 }
 
 // filterSyncableCommits validates and filters commits selected for syncing.

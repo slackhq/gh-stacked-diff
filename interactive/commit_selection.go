@@ -42,6 +42,8 @@ type CommitSelectionOptions struct {
 	Prompt           string
 	GitDir           string
 	DisabledBranches map[string]bool
+	// Select and unselect all commits of a `gh stack` stack together. Requires MultiSelect.
+	GroupStacks bool
 	// List commits from the local main branch instead of the current branch.
 	FromLocalMain bool
 }
@@ -130,6 +132,9 @@ func GetCommitSelection(options CommitSelectionOptions) ([]templates.GitLog, err
 		footer = templates.DuplicateSubjectLegend
 	}
 	commitSelector := NewCommitSelector(options.Prompt, columns, rows, options.MultiSelect, rowEnabled, footer)
+	if options.GroupStacks {
+		commitSelector = commitSelector.WithRowGroups(getStackGroups(stackBranches))
+	}
 	program := newProgram(commitSelector, appConfig.Io)
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -146,6 +151,26 @@ func GetCommitSelection(options CommitSelectionOptions) ([]templates.GitLog, err
 		selectedCommits = append(selectedCommits, newCommits[selectedRow])
 	}
 	return selectedCommits, nil
+}
+
+// getStackGroups returns, for each branch ("" for none), a number identifying its `gh stack` stack,
+// or -1 if the branch is not in a stack.
+func getStackGroups(branches []string) []int {
+	groups := make([]int, len(branches))
+	groupsByStack := make(map[string]int)
+	for i, branch := range branches {
+		groups[i] = -1
+		stack := gitutil.GetGhStackBranches(branch)
+		if len(stack) == 0 {
+			continue
+		}
+		key := strings.Join(stack, "\n")
+		if _, ok := groupsByStack[key]; !ok {
+			groupsByStack[key] = len(groupsByStack)
+		}
+		groups[i] = groupsByStack[key]
+	}
+	return groups
 }
 
 // Add lines for each commit for every PR that has more than one commit.
