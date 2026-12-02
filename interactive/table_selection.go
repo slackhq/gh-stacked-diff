@@ -31,10 +31,13 @@ type CommitSelector struct {
 	SelectedRows []int
 	multiselect  bool
 	rowEnabled   func(row int) bool
-	completed    bool
-	prompt       string
-	footer       string
-	windowWidth  int
+	// rowGroups[row] is the group of the row, or -1 if not in a group. Selecting or unselecting a row
+	// selects or unselects every enabled row of its group. Nil if there are no groups.
+	rowGroups   []int
+	completed   bool
+	prompt      string
+	footer      string
+	windowWidth int
 }
 
 var _ tea.Model = CommitSelector{}
@@ -60,11 +63,13 @@ func (m CommitSelector) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.multiselect || !m.rowEnabled(m.table.Cursor()) {
 				break
 			}
-			existingIndex := slices.Index(m.SelectedRows, m.table.Cursor())
-			if existingIndex != -1 {
-				m.SelectedRows = slices.Delete(m.SelectedRows, existingIndex, existingIndex+1)
+			cursorRows := m.rowsInGroupOf(m.table.Cursor())
+			if slices.Contains(m.SelectedRows, m.table.Cursor()) {
+				m.SelectedRows = slices.DeleteFunc(m.SelectedRows, func(row int) bool {
+					return slices.Contains(cursorRows, row)
+				})
 			} else {
-				m.SelectedRows = append(m.SelectedRows, m.table.Cursor())
+				m.selectRows(cursorRows)
 			}
 			return m, nil
 		case "enter":
@@ -72,7 +77,7 @@ func (m CommitSelector) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			if !slices.Contains(m.SelectedRows, m.table.Cursor()) {
-				m.SelectedRows = append(m.SelectedRows, m.table.Cursor())
+				m.selectRows(m.rowsInGroupOf(m.table.Cursor()))
 			}
 			m.completed = true
 			return m, tea.Quit
@@ -104,6 +109,36 @@ func (m CommitSelector) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
 	return m, cmd
+}
+
+// rowsInGroupOf returns the enabled rows that are selected together with row: its whole group,
+// or just row if it is not in a group.
+func (m CommitSelector) rowsInGroupOf(row int) []int {
+	if m.rowGroups == nil || row >= len(m.rowGroups) || m.rowGroups[row] == -1 {
+		return []int{row}
+	}
+	rows := []int{}
+	for i, group := range m.rowGroups {
+		if group == m.rowGroups[row] && m.rowEnabled(i) {
+			rows = append(rows, i)
+		}
+	}
+	return rows
+}
+
+func (m *CommitSelector) selectRows(rows []int) {
+	for _, row := range rows {
+		if !slices.Contains(m.SelectedRows, row) {
+			m.SelectedRows = append(m.SelectedRows, row)
+		}
+	}
+}
+
+// WithRowGroups makes rows that have the same group number (rowGroups[row]) be selected and
+// unselected together. Use -1 for rows that are not in a group.
+func (m CommitSelector) WithRowGroups(rowGroups []int) CommitSelector {
+	m.rowGroups = rowGroups
+	return m
 }
 
 // skipDisabledRows moves the cursor by step (-1 or 1) until it lands on
